@@ -1,0 +1,17 @@
+# Secrets — never commit. (.env.example stays tracked as the template.)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+# Upstream report binaries (populated by scripts/sync-reports.sh; the checked-in
+# .prpt files carry Pentaho's own encrypted credential blobs — keep them local).
+reports/pentaho/*.prpt
+reports/pentaho/*.properties
+reports/birt/*
+!reports/birt/.gitkeep
+# Build/test artifacts and process notes (host paths, throwaway volumes).
+*.pdf
+docs/superpowers/

@@ -1,0 +1,94 @@
+# FinMis front door. Bind-mounted template (config/nginx/conf.d/finmis.conf.template).
+# ${PROXY_DOMAIN} is rendered by the stock nginx entrypoint at container start.
+# Reload after edits, no rebuild (restart needed only for new template vars):
+#   docker compose exec proxy nginx -s reload
+#
+# Layout:
+#   http://$host/.well-known/acme-challenge/ -> certbot webroot (plain HTTP)
+#   http://$host/*                            -> 301 to https (except ACME)
+#   https://$host/                            -> finmis-web static app (host dir)
+#   https://$host/fineract-provider/*         -> fineract:8080 (plain backend)
+#   https://$host/gateway/*                   -> gateway:9191 (prefix stripped)
+
+upstream fineract_backend {
+  # Fineract serves TLS-only (FINERACT_SERVER_SSL_ENABLED=true closes :8080).
+  server fineract:8443;
+}
+
+upstream gateway_backend {
+  server gateway:9191;
+}
+
+upstream copilot_backend {
+  server copilot:8090;
+}
+
+# Plain HTTP: ACME challenges + redirect everything else to HTTPS.
+server {
+  listen 80;
+  server_name ${PROXY_DOMAIN};
+
+  location /.well-known/acme-challenge/ {
+    root /var/www/certbot;
+  }
+
+  location / {
+    return 301 https://$host$request_uri;
+  }
+}
+
+server {
+  listen 443 ssl;
+  server_name ${PROXY_DOMAIN};
+
+  ssl_certificate /etc/letsencrypt/live/${PROXY_DOMAIN}/fullchain.pem;
+  ssl_certificate_key /etc/letsencrypt/live/${PROXY_DOMAIN}/privkey.pem;
+  ssl_protocols TLSv1.2 TLSv1.3;
+  ssl_prefer_server_ciphers on;
+
+  client_max_body_size 50m;
+  proxy_read_timeout 300s;
+  proxy_connect_timeout 30s;
+
+  # --- Web app (host files, independent of container + config) ---
+  # Built via scripts/build-webapp.sh into webapps/finmis-web/ (Angular
+  # emits the runnable app under browser/). Extra apps mount the same way.
+  location / {
+    root /usr/share/nginx/html/finmis-web/browser;
+    index index.html;
+    try_files $uri $uri/ /index.html;
+  }
+
+  # --- Fineract API (same prefix the web app expects) ---
+  # TLS backend with fineract's own self-signed cert: no verify, inside compose net.
+  location /fineract-provider/ {
+    proxy_pass https://fineract_backend;
+    proxy_ssl_verify off;
+    proxy_ssl_session_reuse on;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+  }
+
+  # --- Message gateway API (prefix stripped: /gateway/sms -> /sms) ---
+  location /gateway/ {
+    proxy_pass http://gateway_backend/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+  }
+
+  # --- Copilot chat API (path preserved: /copilot/api/... -> gateway as-is) ---
+  # SSE streams chat tokens; hold connections open past default timeouts.
+  location /copilot/ {
+    proxy_pass http://copilot_backend;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_read_timeout 360s;
+  }
+}
