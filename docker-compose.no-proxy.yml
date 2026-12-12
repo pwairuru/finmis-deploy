@@ -9,7 +9,7 @@ name: finmis
 # See config/nginx/conf.d/finmis.conf.template for the location blocks
 # (copy the pattern, adjust roots/upstreams).
 # Usage: docker compose -f docker-compose.no-proxy.yml --env-file .env up -d
-# (Build note: no local images here — `docker compose pull` suffices.)
+# (Build note: no local images here, so plain `docker compose pull` suffices.)
 
 services:
   db:
