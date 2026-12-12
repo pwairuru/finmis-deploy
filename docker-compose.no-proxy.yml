@@ -1,0 +1,135 @@
+name: finmis
+# No-proxy variant: db + fineract + gateway + copilot, no `proxy` service.
+# Use this when TLS termination and static-file serving live elsewhere
+# (host nginx, another machine, ingress controller). Point that proxy at:
+#   fineract  -> <this-host>:8080 (plain HTTP) or :8443 (TLS backend)
+#   gateway   -> <this-host>:9191   (/health, /sms/*, prefix preserved)
+#   copilot   -> <this-host>:8090   (/copilot/*, path preserved)
+# and serve ./webapps/ (finmis-web build output) as static files.
+# See config/nginx/conf.d/finmis.conf.template for the location blocks
+# (copy the pattern, adjust roots/upstreams).
+# Usage: docker compose -f docker-compose.no-proxy.yml --env-file .env up -d
+# (Build note: no local images here — `docker compose pull` suffices.)
+
+services:
+  db:
+    image: ${POSTGRES_IMAGE:-postgres:19}
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-fineract}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-fineract_tenants}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./config/postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+
+  fineract:
+    image: ${FINERACT_IMAGE:-wairuru/finmis:1.16.1}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      # JDBC pool points at the db service above (Postgres default).
+      FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME: org.postgresql.Driver
+      FINERACT_HIKARI_JDBC_URL: jdbc:postgresql://db:5432/${POSTGRES_DB:-fineract_tenants}
+      FINERACT_HIKARI_USERNAME: ${POSTGRES_USER:-fineract}
+      FINERACT_HIKARI_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      FINERACT_DEFAULT_TENANTDB_HOSTNAME: db
+      FINERACT_DEFAULT_TENANTDB_PORT: "5432"
+      FINERACT_DEFAULT_TENANTDB_UID: ${POSTGRES_USER:-fineract}
+      FINERACT_DEFAULT_TENANTDB_PWD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      FINERACT_PENTAHO_REPORTS_PATH: /opt/pentahoReports
+    volumes:
+      # Reports are files on the host, NOT in the image. Edit freely.
+      - ${PENTAHO_REPORTS_DIR:-./reports/pentaho}:/opt/pentahoReports:ro
+      - ${BIRT_REPORTS_DIR:-./reports/birt}:/opt/birt:ro
+      - fineract-logs:/var/log/fineract
+    ports:
+      - "${FINERACT_HTTPS_PORT:-8443}:8443"
+      - "${FINERACT_HTTP_PORT:-8080}:8080"
+    healthcheck:
+      # Image has no curl/wget (JRE only). TCP connect proves ports open.
+      # App readiness: curl -k https://localhost:8443/fineract-provider/actuator/health -> {"status":"UP"}
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/8080' || bash -c '</dev/tcp/127.0.0.1/8443'"]
+      interval: 30s
+      timeout: 5s
+      retries: 10
+      start_period: 180s
+
+  gateway:
+    image: ${GATEWAY_IMAGE:-wairuru/message-gateway-rs:1.0.1}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${GATEWAY_DB_USER:-messagegateway}:${GATEWAY_DB_PASSWORD:?set GATEWAY_DB_PASSWORD in .env}@db:5432/${GATEWAY_DB_NAME:-messagegateway}
+      APP_ENV: production
+      PORT: "9191"
+      GUNICORN_WORKERS: ${GATEWAY_WORKERS:-2}
+      LOG_LEVEL: ${GATEWAY_LOG_LEVEL:-INFO}
+      LOG_DIR: /var/log/message-gateway
+      RETRY_POLL_INTERVAL_SECONDS: ${GATEWAY_RETRY_POLL_INTERVAL_SECONDS:-300}
+      RETRY_WORKER_ENABLED: ${GATEWAY_RETRY_WORKER_ENABLED:-true}
+      MAX_RETRY_COUNT: ${GATEWAY_MAX_RETRY_COUNT:-10}
+      PROVIDER_HTTP_TIMEOUT: ${GATEWAY_PROVIDER_HTTP_TIMEOUT:-10.0}
+      CORS_ALLOWED_ORIGINS: ${GATEWAY_CORS_ALLOWED_ORIGINS:-}
+    volumes:
+      - gateway-logs:/var/log/message-gateway
+    ports:
+      - "${GATEWAY_PORT:-9191}:9191"
+    healthcheck:
+      # curl (rust image) OR python-urllib (python fallback image).
+      test: ["CMD-SHELL", "curl -f http://localhost:9191/health || python -c \"import urllib.request; urllib.request.urlopen('http://localhost:9191/health')\" || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  copilot:
+    image: ${COPILOT_IMAGE:-wairuru/copilot-gateway:latest}
+    restart: unless-stopped
+    depends_on:
+      - fineract
+    env_file:
+      - .env
+    environment:
+      COPILOT_PORT: "8090"
+      # Must equal the web-app backend origin or the drift guard refuses.
+      FINERACT_BASE_URL: ${COPILOT_FINERACT_BASE_URL:-https://${PROXY_DOMAIN}}
+      FINERACT_API_PATH: ${COPILOT_FINERACT_API_PATH:-/fineract-provider/api/v1}
+      COPILOT_LLM_PROVIDER: ${COPILOT_LLM_PROVIDER:-mock}
+      COPILOT_LLM_API_KEY: ${COPILOT_LLM_API_KEY:-}
+      COPILOT_LLM_MODEL: ${COPILOT_LLM_MODEL:-qwen/qwen3.6-27b}
+      COPILOT_LLM_BASE_URL: ${COPILOT_LLM_BASE_URL:-}
+      COPILOT_ALLOWED_ORIGINS: ${COPILOT_ALLOWED_ORIGINS:-https://${PROXY_DOMAIN}}
+      COPILOT_DATA_RESIDENCY: ${COPILOT_DATA_RESIDENCY:-cloud}
+      COPILOT_APPROVAL_TTL_SECONDS: ${COPILOT_APPROVAL_TTL_SECONDS:-300}
+    ports:
+      - "${COPILOT_PORT:-8090}:8090"
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/8090' || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+
+volumes:
+  pgdata:
+  fineract-logs:
+  gateway-logs:

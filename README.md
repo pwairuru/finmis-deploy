@@ -13,6 +13,7 @@ without rebuilding anything.
 
 - `docker-compose.yml`: `db` (postgres:19), `fineract` (our Hub image), `gateway` (message gateway)
 - `docker-compose.external-postgres.yml`: same app services, no `db`; points at your existing server
+- `docker-compose.no-proxy.yml`: same as the default file without `proxy`, for when TLS and static files are served elsewhere (own nginx, another host). Exposes `8080`/`8443`/`9191`/`8090`; serve `webapps/` yourself (see [No-proxy variant](#no-proxy-variant))
 - `.env.example`: copy to `.env`, fill secrets (never commit `.env`)
 - `scripts/sync-reports.sh`: populate `reports/pentaho/` from the pentaho repo plus custom files
 - `reports/`: the live reports, mounted `:ro` into the container
@@ -40,8 +41,9 @@ chmod +x scripts/*.sh
 # mkdir -p reports/pentaho/default && cp override.prpt reports/pentaho/default/
 mkdir -p reports/birt
 
-# 4. start
-docker compose pull
+# 4. start (proxy is a local build, so build it once first)
+docker compose pull --ignore-buildable
+docker compose build proxy
 docker compose up -d
 docker compose logs -f fineract   # wait for "Started ServerApplication"
 
@@ -86,6 +88,31 @@ CREATE DATABASE messagegateway OWNER messagegateway;
 
 Fineract migrations still run automatically on first boot; the gateway
 migrates itself. Reports work identically (same mounts).
+
+## No-proxy variant
+
+`docker-compose.no-proxy.yml` starts everything except the `proxy` service.
+Use it when TLS termination and static-file serving already exist somewhere
+else: host nginx, another machine, an ingress controller.
+
+```bash
+cp .env.example .env
+nano .env   # passwords, image pins (PROXY_* vars unused here)
+docker compose -f docker-compose.no-proxy.yml pull
+docker compose -f docker-compose.no-proxy.yml up -d
+```
+
+No local build is involved, so plain `pull` works. On your own proxy, serve
+`./webapps/` as static files and reverse-proxy these backends (same host or
+another; the header comment at the top of the file lists the ports):
+
+- fineract on `8080` (plain) or `8443` (TLS backend), paths under `/fineract-provider/*`
+- gateway on `9191` (`/health`, `/sms/*`, prefix preserved)
+- copilot on `8090` (`/copilot/*`, path preserved, SSE timeouts raised)
+
+`config/nginx/conf.d/finmis.conf.template` in this repo shows the location
+blocks to copy. Keep `COPILOT_FINERACT_BASE_URL` equal to the origin your
+browser uses, or the copilot drift guard refuses to run.
 
 ## Reverse proxy (nginx + automatic HTTPS)
 
